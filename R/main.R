@@ -1,4 +1,4 @@
-
+#' @import randomForest
 # Internal helper: load a saved model
 .load_metabric_model <- function(model_file) {
 

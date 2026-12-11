@@ -2,3 +2,4 @@
 
 export(predict_baseline)
 export(predict_treatment)
+import(randomForest)
