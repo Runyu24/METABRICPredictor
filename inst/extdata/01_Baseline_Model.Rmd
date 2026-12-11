@@ -1,0 +1,799 @@
+---
+title: "final_Project"
+author: "Shunran.Wang24"
+date: "2026-12-04"
+output: html_document
+---
+
+## **Step 1 - Data Loading & Inspection**
+
+```{r}
+# Load METABRIC dataset
+df <- read.csv(file.choose())
+```
+
+```{r}
+#Separate Different Data Types
+clinical_data <- df[, 1:31]
+gene_expression_data <- df[, 32:520]
+gene_mutation_data <- df[, 521:628]
+
+# Check overall survival time
+summary(df$overall_survival_months)
+
+# Check survival status
+table(df$overall_survival, useNA = "ifany") 
+class(df$overall_survival)
+# Check missing values
+sum(is.na(df$overall_survival_months))
+sum(is.na(df$overall_survival))
+```
+
+## **Step 2 - Target Definition**
+
+```{r}
+# Define five-year survival outcome
+df$death_5yr <- ifelse(
+  df$overall_survival_months <= 60 &
+    df$overall_survival == 0,
+  1,
+  ifelse(df$overall_survival_months >= 60, 
+         0, NA)
+)
+table(df$death_5yr, useNA = "ifany")
+```
+
+从两个原始变量构建出一个新的 Target Label——`death_5yr`，让研究问题转化为 Binary Classification（二分类问题）。
+
+`useNA = "ifany"`用法，`ifelse`用法
+
+```         
+ifelse(condition1,
+       value1,
+       ifelse(condition2,
+              value2,
+              value3))
+```
+
+## **Step 3 - Data Preprocessing**
+
+```{r}
+# Remove patients with unknown five-year survival outcomes
+df_clean <- df[!is.na(df$death_5yr), ]
+dim(df_clean)
+```
+
+```{r}
+# Convert the target variable to a factor
+df_clean$death_5yr <- factor(
+  df_clean$death_5yr,
+  levels = c(0, 1),
+  labels = c("Negative", "Positive")
+)
+
+class(df_clean$death_5yr)
+table(df_clean$death_5yr)
+```
+
+## **Step 4 - Data Splitting**
+
+```{r}
+set.seed(123)
+
+# Identify samples from each class
+negative_index <- which(df_clean$death_5yr == "Negative")
+positive_index <- which(df_clean$death_5yr == "Positive")
+
+train_negative <- sample(
+  negative_index,
+  size = round(0.8 * length(negative_index))
+)
+train_positive <- sample(
+  positive_index,
+  size = round(0.8 * length(positive_index))
+)
+
+# Combine training sample indices
+train_index <- c(train_negative, train_positive)
+
+
+train_data <- df_clean[train_index, ]
+test_data <- df_clean[-train_index, ]
+```
+
+## **Step 5 — Feature Engineering**
+
+```{r}
+# Define candidate clinical features
+clinical_features <- c(
+  "age_at_diagnosis",
+  "tumor_size",
+  "lymph_nodes_examined_positive",
+  "tumor_stage",
+  "neoplasm_histologic_grade",
+  "tumor_other_histologic_subtype",
+  "er_status",
+  "pr_status",
+  "her2_status"
+)
+
+# Extract features from training data
+train_clinical <- train_data[, clinical_features]
+dim(train_clinical)
+head(train_clinical)
+
+test_clinical <- test_data[, clinical_features]
+dim(test_clinical)
+```
+
+```{r}
+# Define gene expression features
+gene_features <- colnames(df)[32:520]
+
+# Extract gene expression data from training set
+train_gene <- train_data[, gene_features]
+test_gene <- test_data[, gene_features]
+
+# Check dimensions
+dim(train_gene)
+head(train_gene)
+dim(test_gene)
+```
+
+```{r}
+#sub-step1
+sapply(train_clinical, class)
+table(sapply(train_gene, class))
+
+#sub-step2
+# Count missing values in each clinical feature
+colSums(is.na(train_clinical))
+# Calculate missing value percentages
+colMeans(is.na(train_clinical)) * 100
+
+# Check empty strings in clinical features
+sapply(train_clinical, function(x) {
+  sum(trimws(as.character(x)) == "", na.rm = TRUE)
+})
+
+
+#sub-step3
+# Count total gene missing values
+sum(is.na(train_gene))
+# Count missing values for each gene
+gene_missing <- colSums(is.na(train_gene))
+gene_missing[gene_missing > 0]   # Identify genes with missing values
+# Count genes with missing values
+sum(gene_missing > 0)
+```
+
+```{r}
+# Remove the feature with a high missing rate
+clinical_features <- setdiff( clinical_features, "tumor_stage")
+# Update clinical datasets
+train_clinical <- train_data[, clinical_features]
+test_clinical <- test_data[, clinical_features]
+dim(train_clinical)
+dim(test_clinical)
+
+
+#subpart1_tumor-size-makeup
+tumor_size_median <- median(train_clinical$tumor_size,na.rm = TRUE)
+tumor_size_median
+# Impute training data
+train_clinical$tumor_size[is.na(train_clinical$tumor_size)] <- tumor_size_median
+# Impute testing data
+test_clinical$tumor_size[is.na(test_clinical$tumor_size)] <- tumor_size_median
+
+#subpart2_Histological Grade make-up
+table(train_clinical$neoplasm_histologic_grade) # Check grade distribution
+# Calculate mode
+grade_mode <- as.numeric(
+  names(which.max(
+    table(train_clinical$neoplasm_histologic_grade)
+  ))
+)
+grade_mode
+# Impute training data
+train_clinical$neoplasm_histologic_grade[is.na(train_clinical$neoplasm_histologic_grade)] <- grade_mode
+# Impute testing data
+test_clinical$neoplasm_histologic_grade[is.na(test_clinical$neoplasm_histologic_grade)] <- grade_mode
+
+# Check remaining missing values
+colSums(is.na(train_clinical))
+colSums(is.na(test_clinical))
+```
+
+```{r}
+#While some categories contain a large number of patients, others only have a few. Directly feeding these categories into a machine learning model may make it difficult to learn reliable patterns from the underrepresented groups. Therefore, we aim to merge these low-frequency categories
+# Extract histological subtype
+train_subtype <- as.character(train_clinical$tumor_other_histologic_subtype)
+test_subtype <- as.character(test_clinical$tumor_other_histologic_subtype)
+# Remove leading and trailing spaces
+train_subtype <- trimws(train_subtype)
+test_subtype <- trimws(test_subtype)
+
+# Replace missing and empty values with "Unknown"
+train_subtype[is.na(train_subtype) | train_subtype == ""] <- "Unknown"
+test_subtype[is.na(test_subtype) | test_subtype == ""] <- "Unknown"
+# Check results
+table(train_subtype)
+
+
+# Count the frequency 
+subtype_counts <- table(train_subtype)
+subtype_counts
+
+# Identify categories with fewer than 20 patients
+rare_subtypes <- names(subtype_counts[subtype_counts < 20])
+# Keep Unknown as a separate category
+rare_subtypes <- setdiff(rare_subtypes, "Unknown")
+rare_subtypes
+
+# Combine rare categories into "Other"合并
+train_subtype[train_subtype %in% rare_subtypes] <- "Other"
+test_subtype[test_subtype %in% rare_subtypes] <- "Other"
+
+# Handle unseen categories
+test_subtype[!test_subtype %in% train_subtype] <- "Other"
+
+
+# Update the clinical datasets更新数据框
+train_clinical$tumor_other_histologic_subtype <- train_subtype
+test_clinical$tumor_other_histologic_subtype <- test_subtype
+# Check the final distribution
+table(train_clinical$tumor_other_histologic_subtype)
+table(test_clinical$tumor_other_histologic_subtype)
+```
+
+**Categorical Encoding（分类变量编码）**
+
+```{r}
+# Define categorical features
+categorical_features <- c(
+  "neoplasm_histologic_grade",
+  "tumor_other_histologic_subtype",
+  "er_status",
+  "pr_status",
+  "her2_status"
+)
+
+# Convert categorical features to factors
+for (feature in categorical_features) {
+  train_clinical[[feature]] <- factor(
+    train_clinical[[feature]]
+  )
+  test_clinical[[feature]] <- factor(
+    test_clinical[[feature]],
+    levels = levels(train_clinical[[feature]]) 
+  )
+}
+
+
+sapply(train_clinical, class)
+sapply(test_clinical, class)
+colSums(is.na(train_clinical))
+colSums(is.na(test_clinical))
+```
+
+**基因表达数据检查**
+
+```{r}
+# Calculate the mean
+gene_means <- colMeans(train_gene, na.rm = TRUE)
+summary(gene_means)
+
+# Calculate the standard deviation
+gene_sds <- sapply(train_gene, sd, na.rm = TRUE)
+summary(gene_sds)
+
+# Identify zero-variance or invalid genes
+gene_sds[!is.finite(gene_sds) | gene_sds == 0]
+```
+
+```{r}
+# Check missing values in clinical data
+sum(is.na(train_clinical))
+sum(is.na(test_clinical))
+# Check missing values in gene expression data
+sum(is.na(train_gene))
+sum(is.na(test_gene))
+
+# Check final dimensions
+dim(train_clinical)
+dim(test_clinical)
+dim(train_gene)
+dim(test_gene)
+
+# Check row alignment with the original datasets
+identical(rownames(train_clinical), rownames(train_data))
+identical(rownames(train_gene), rownames(train_data))
+identical(rownames(test_clinical), rownames(test_data))
+identical(rownames(test_gene), rownames(test_data))
+
+# Check finite gene expression values
+all(is.finite(as.matrix(train_gene)))
+all(is.finite(as.matrix(test_gene)))
+```
+
+## **Step 6 - Feature selection**
+
+```{r}
+#Differential Expression Analysis
+# Extract target labels from the training set
+train_labels <- train_data$death_5yr
+table(train_labels)
+# Check sample alignment
+length(train_labels)
+nrow(train_gene)
+identical(rownames(train_gene),
+          rownames(train_data))
+
+
+#step2
+# Perform Welch's t-test for all genes
+gene_pvalues <- sapply(train_gene, function(gene) {
+  negative_group <- gene[train_labels == "Negative"]
+  positive_group <- gene[train_labels == "Positive"]
+  t.test(negative_group, positive_group)$p.value
+})
+
+length(gene_pvalues)
+head(gene_pvalues, 10)
+summary(gene_pvalues)
+
+
+# Create a data frame for differential expression results整理成表格
+gene_results <- data.frame(
+  Gene = names(gene_pvalues),
+  P_value = as.numeric(gene_pvalues)
+)
+# Sort genes by P-value
+gene_results <- gene_results[order(gene_results$P_value), ] #order function
+# Display the top 10 genes
+head(gene_results, 10)
+```
+
+```{r}
+#Benjamini–Hochberg Correction to control False Discovery Rate
+
+# Perform Benjamini-Hochberg correction
+gene_results$Adjusted_P_value <- p.adjust(
+  gene_results$P_value,
+  method = "BH"
+)
+head(gene_results, 10)
+
+
+# Select statistically significant genes
+candidate_genes <- gene_results$Gene[
+  gene_results$Adjusted_P_value < 0.1
+]
+# Check the number of candidate genes
+length(candidate_genes)
+# Display candidate genes
+candidate_genes
+
+# Compare different significance thresholds
+sum(gene_results$P_value < 0.05)
+sum(gene_results$Adjusted_P_value < 0.05)
+sum(gene_results$Adjusted_P_value < 0.1)
+```
+
+```{r}
+library(randomForest)
+library(ggplot2)
+train_gene_candidate <- train_gene[, candidate_genes, drop = FALSE]
+dim(train_gene_candidate)
+
+set.seed(123)
+rf_preliminary <- randomForest(x = train_gene_candidate, y = train_labels,
+  ntree = 500,
+  importance = TRUE
+)
+print(rf_preliminary)
+
+#Check class imbalance
+table(train_labels)
+minority_size <- min(table(train_labels))
+minority_size
+
+
+# Train Balanced Random Forest
+set.seed(123)
+rf_balanced <- randomForest(
+  x = train_gene_candidate, y = train_labels, ntree = 500, importance = TRUE,
+  strata = train_labels,
+  sampsize = c(
+    Negative = minority_size,
+    Positive = minority_size
+  ),
+  replace = TRUE
+)
+print(rf_balanced)
+
+# 6.4.5 Compare confusion matrices
+rf_preliminary$confusion
+rf_balanced$confusion
+
+# 6.4.6 Extract balanced model feature importance
+balanced_importance <- importance(
+  rf_balanced, type = 1, scale = FALSE
+)
+
+# 6.4.7 Create feature importance results
+balanced_importance_results <- data.frame(
+  Gene = rownames(balanced_importance),
+  Importance = as.numeric(balanced_importance)
+)
+
+# 6.4.8 Rank genes by feature importance
+balanced_importance_results <-
+  balanced_importance_results[
+    order(
+      balanced_importance_results$Importance,
+      decreasing = TRUE
+    ),
+  ]
+
+head(balanced_importance_results, 20)
+```
+
+```{r}
+# 6.5 Select the top 10 genes
+final_selected_genes <- head(
+  balanced_importance_results$Gene, 10
+)
+
+final_gene_importance <- head(
+  balanced_importance_results, 10
+)
+
+# Check selected genes
+final_selected_genes
+length(final_selected_genes)
+
+
+# Extract the selected 10 gene features
+train_gene_selected <- train_gene[
+  , final_selected_genes, drop = FALSE
+]
+test_gene_selected <- test_gene[
+  , final_selected_genes, drop = FALSE
+]
+
+# Extract the 8 processed clinical features
+train_clinical_only <- train_clinical[
+  , clinical_features, drop = FALSE
+]
+test_clinical_only <- test_clinical[
+  , clinical_features, drop = FALSE
+]
+
+# Check patient alignment
+stopifnot(
+  identical(rownames(train_clinical_only),
+            rownames(train_gene_selected)),
+  identical(rownames(test_clinical_only),
+            rownames(test_gene_selected))
+)
+
+
+# Combine clinical and gene features
+train_combined <- cbind(train_clinical_only,train_gene_selected)
+test_combined <- cbind(test_clinical_only, test_gene_selected)
+
+# Check dimensions
+dim(train_clinical_only)
+dim(test_clinical_only)
+dim(train_gene_selected)
+dim(test_gene_selected)
+dim(train_combined)
+dim(test_combined)
+# Check missing values
+sum(is.na(train_combined))
+sum(is.na(test_combined))
+```
+
+## Step7 - **Model Training**
+
+```{r}
+# Train five-year survival prediction model
+library(randomForest)
+minority_size <- min(table(train_labels))
+set.seed(123)
+
+rf_survival <- randomForest(
+  x = train_combined,
+  y = train_labels,
+  ntree = 500,
+  importance = TRUE,
+  strata = train_labels,
+  sampsize = c(
+    Negative = minority_size,
+    Positive = minority_size
+  ),
+  replace = TRUE
+)
+
+print(rf_survival)
+names(rf_survival$forest$ncat)
+rf_survival <- randomForest(
+  x = train_combined,
+  y = train_labels,
+  ntree = 500,
+  importance = TRUE,
+  strata = train_labels,
+  sampsize = c(
+    Negative = minority_size,
+    Positive = minority_size
+  ),
+  replace = TRUE
+)
+
+print(rf_survival)
+names(rf_survival$forest$ncat)
+saveRDS(
+  rf_survival,
+  file = "baseline_model.rds"
+)
+```
+```
+## Step8 - **Model Performance Evaluation**
+
+```{r}
+# Model Evaluation
+# Model Evaluation
+
+# Extract true labels from the testing set
+test_labels <- factor(
+  test_data$death_5yr,
+  levels = c("Negative", "Positive")
+)
+
+# 8.1 Predict positive-class scores
+prob_test <- predict(
+  rf_survival,
+  newdata = test_combined,
+  type = "prob"
+)[, "Positive"]
+
+# Convert scores into predicted classes
+pred_test <- ifelse(
+  prob_test > 0.5,
+  "Positive",
+  "Negative"
+)
+
+pred_test <- factor(
+  pred_test,
+  levels = c("Negative", "Positive")
+)
+
+# Check sample alignment
+stopifnot(
+  identical(rownames(test_combined), rownames(test_data)),
+  length(test_labels) == length(pred_test),
+  !anyNA(test_labels),
+  !anyNA(pred_test)
+)
+
+# 8.2 Create confusion matrix
+cm <- table(Actual = test_labels,Predicted = pred_test)
+cm
+
+# Extract confusion matrix values
+TN <- cm["Negative", "Negative"]
+FP <- cm["Negative", "Positive"]
+FN <- cm["Positive", "Negative"]
+TP <- cm["Positive", "Positive"]
+
+
+# 8.3 Calculate evaluation metrics
+accuracy <- (TP + TN) / sum(cm)
+precision <- if (TP + FP == 0) NA_real_ else TP / (TP + FP)
+recall <- TP / (TP + FN)
+specificity <- TN / (TN + FP)
+fpr <- FP / (FP + TN)
+f1_score <- 2 * TP / (2 * TP + FP + FN)
+balanced_accuracy <- (recall + specificity) / 2
+
+
+# Create evaluation results table
+evaluation_results <- data.frame(
+  Accuracy = accuracy,
+  Precision = precision,
+  Recall = recall,
+  Specificity = specificity,
+  FPR = fpr,
+  F1_score = f1_score,
+  Balanced_Accuracy = balanced_accuracy
+)
+
+evaluation_results
+```
+
+## Step9 - **ROC and PR Curve Analysis**
+
+```{r}
+# Step 9 — ROC & PRC Analysis
+
+library(ggplot2)
+library(precrec)
+
+# 9.1 Extract prediction scores and true labels
+# 重新提取预测分数和真实标签
+
+prob_test <- predict(
+  rf_survival,
+  newdata = test_combined,
+  type = "prob"
+)[, "Positive"]
+
+test_labels <- factor(
+  test_data$death_5yr,
+  levels = c("Negative", "Positive")
+)
+
+# Check data consistency
+stopifnot(
+  identical(rownames(test_combined), rownames(test_data)),
+  length(prob_test) == length(test_labels),
+  length(prob_test) == nrow(test_combined),
+  !anyNA(prob_test),
+  !anyNA(test_labels)
+)
+
+length(prob_test)
+length(test_labels)
+
+
+# 9.2 Generate 100 decision thresholds
+# 生成100个分类阈值
+
+thresholds <- seq(0.05, 0.95, length.out = 100)
+
+
+# Initialize a data frame
+plot_df <- data.frame(
+  Threshold = thresholds,
+  precision = NA_real_,
+  recall = NA_real_,
+  FPR = NA_real_
+)
+
+
+# 9.3 Calculate metrics at each threshold
+# 计算不同阈值下的评估指标
+
+for (i in seq_along(thresholds)) {
+  
+  # Generate predicted classes
+  pred_i <- factor(
+    ifelse(
+      prob_test > thresholds[i],
+      "Positive",
+      "Negative"
+    ),
+    levels = c("Negative", "Positive")
+  )
+  
+  # Create confusion matrix
+  cm_i <- table(
+    Actual = test_labels,
+    Predicted = pred_i
+  )
+  
+  # Extract confusion matrix values
+  TP_i <- cm_i["Positive", "Positive"]
+  TN_i <- cm_i["Negative", "Negative"]
+  FP_i <- cm_i["Negative", "Positive"]
+  FN_i <- cm_i["Positive", "Negative"]
+  
+  # Calculate precision
+  if (TP_i + FP_i > 0) {
+    plot_df$precision[i] <- TP_i / (TP_i + FP_i)
+  }
+  
+  # Calculate recall
+  plot_df$recall[i] <- TP_i / (TP_i + FN_i)
+  
+  # Calculate false positive rate
+  plot_df$FPR[i] <- FP_i / (FP_i + TN_i)
+  
+}
+
+# Check results
+head(plot_df)
+
+
+# 9.4 Plot ROC curve
+# 绘制ROC曲线
+
+roc_plot <- ggplot(
+  plot_df,
+  aes(x = FPR, y = recall)
+) +
+  geom_point(color = "red", size = 1.5) +
+  geom_path(color = "red", linewidth = 1) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+  labs(
+    title = "ROC Curve",
+    x = "False Positive Rate",
+    y = "True Positive Rate (Recall)"
+  ) +
+  theme_classic()
+
+print(roc_plot)
+
+
+# 9.5 Calculate PRC baseline
+prc_baseline <- mean(test_labels == "Positive")
+
+
+# 9.6 Plot Precision-Recall curve
+# 绘制PR曲线
+
+prc_plot <- ggplot(
+  plot_df,
+  aes(x = recall, y = precision)
+) +
+  geom_point(color = "blue", size = 1.5, na.rm = TRUE) +
+  geom_path(color = "blue", linewidth = 1, na.rm = TRUE) +
+  geom_hline(
+    yintercept = prc_baseline,
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+  labs(
+    title = "Precision-Recall Curve",
+    x = "Recall",
+    y = "Precision"
+  ) +
+  theme_classic()
+
+print(prc_plot)
+
+
+# 9.7 Calculate complete ROC and PRC curves
+# 使用precrec计算完整曲线
+
+curves <- precrec::evalmod(
+  scores = prob_test,
+  labels = as.integer(test_labels == "Positive")
+)
+
+print(autoplot(curves))
+
+
+# 9.8 Calculate AUROC and AUPRC
+# 计算曲线下面积
+
+auc_results <- precrec::auc(curves)
+
+auc_results
+
+auroc <- auc_results$aucs[
+  auc_results$curvetypes == "ROC"
+]
+
+auprc <- auc_results$aucs[
+  auc_results$curvetypes == "PRC"
+]
+
+
+# Create final evaluation table
+
+auc_summary <- data.frame(
+  Metric = c("AUROC", "AUPRC"),
+  Value = c(auroc, auprc),
+  Baseline = c(0.5, prc_baseline)
+)
+
+auc_summary
+```

@@ -1,0 +1,1173 @@
+---
+title: "02_Treatment_Extended_Model"
+author: "Shunran.Wang24"
+date: "2026-12-05"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Step-2 Load saved model and project data
+
+```{r}
+# Step 2: Load saved model and project data
+library(randomForest)
+library(ggplot2)
+library(precrec)
+
+rf_survival <- readRDS("/home/runyu24/R/215_group project/METABRICPredictor/inst/extdata/baseline_model.rds")
+
+project_data <- readRDS("/home/runyu24/R/215_group project/METABRICPredictor/inst/extdata/project_data.rds")
+# Restore original datasets
+train_data <- project_data$train_data
+test_data <- project_data$test_data
+
+# Restore processed clinical features
+train_clinical <- project_data$train_clinical
+test_clinical <- project_data$test_clinical
+
+# Restore gene expression data
+train_gene <- project_data$train_gene
+test_gene <- project_data$test_gene
+
+# Restore selected features
+clinical_features <- project_data$clinical_features
+final_selected_genes <- project_data$final_selected_genes
+
+# Restore combined datasets
+train_combined <- project_data$train_combined
+test_combined <- project_data$test_combined
+
+# Restore outcome labels
+train_labels <- project_data$train_labels
+test_labels <- project_data$test_labels
+
+# Check restored datasets
+dim(train_data)
+dim(test_data)
+dim(train_combined)
+dim(test_combined)
+table(train_labels)
+table(test_labels)
+print(rf_survival)
+```
+
+# **Step-3 Treatment Data Exploration**
+
+```{r}
+# part1
+#Define treatment features
+treatment_features <- c("type_of_breast_surgery", "chemotherapy", "hormone_therapy", "radio_therapy")
+
+# Extract treatment data
+train_treatment <- train_data[, treatment_features, drop = FALSE]
+test_treatment <- test_data[, treatment_features, drop = FALSE]
+dim(train_treatment)
+dim(test_treatment)
+head(train_treatment)
+sapply(train_treatment, class)  #check class
+
+#part2
+# Check missing values and blank entries
+missing_summary <- data.frame(
+  Feature = treatment_features,
+  Missing_Count = sapply(
+    train_treatment,
+    function(x) sum(is.na(x) | trimws(as.character(x)) == "")
+  )
+)
+missing_summary$Missing_Percentage <-
+  missing_summary$Missing_Count / nrow(train_treatment) * 100
+print(missing_summary)
+
+
+#part3
+# Examine treatment category distributions
+for (feature in treatment_features) {
+  cat("\nTreatment feature:", feature, "\n")
+  print(table(
+    train_treatment[[feature]],
+    useNA = "ifany"
+  ))
+  print(round(prop.table(table(
+    train_treatment[[feature]],
+    useNA = "ifany"
+  )) * 100, 2))
+}
+
+
+#part4 Examine treatment features and survival outcomes
+for (feature in treatment_features) {
+  
+  cat("\nTreatment feature:", feature, "\n")
+  
+  treatment_outcome <- table(
+    Treatment = train_treatment[[feature]],
+    Outcome = train_labels,
+    useNA = "ifany"
+  )
+  print(treatment_outcome)
+  
+  # Calculate outcome proportions within each category
+  print(round(
+    prop.table(treatment_outcome, margin = 1) * 100, 2
+  ))
+}
+```
+
+# **Step 4 -Patient Heterogeneity Analysis**
+
+```{r}
+# Examine age distribution
+summary(train_data$age_at_diagnosis)
+
+# Define exploratory age groups
+age_group <- cut(
+  train_data$age_at_diagnosis,
+  breaks = c(-Inf, 50, 65, Inf),
+  labels = c("Under 50", "50-64", "65 and above"),
+  right = FALSE
+)
+table(age_group, useNA = "ifany")
+
+
+# Define subgroup
+analyse_subgroup <- function(group, treatment, outcome) {
+  
+  # Create subgroup contingency table
+  subgroup_table <- table(
+    Group = group,
+    Treatment = treatment,
+    Outcome = outcome
+  )
+  
+  # Extract patient counts
+  result <- as.data.frame(
+    subgroup_table[, , "Negative"] +
+      subgroup_table[, , "Positive"]
+  )
+  colnames(result)[3] <- "Total_Patients"
+  
+  # Extract observed deaths
+  result$Deaths <- as.vector(
+    subgroup_table[, , "Positive"]
+  )
+
+  # Calculate observed five-year mortality
+  result$Mortality_Rate <- ifelse(
+    result$Total_Patients > 0,
+    round(
+      result$Deaths / result$Total_Patients * 100,
+      2
+    ),
+    NA_real_
+  )
+  
+  # Identify subgroups with limited sample sizes
+  result$Small_Subgroup <- (
+    result$Total_Patients < 30 |
+      result$Deaths < 10
+  )
+  return(result)
+}
+
+
+# 4.1 Age and chemotherapy
+age_chemo_results <- analyse_subgroup(
+  group = age_group,
+  treatment = train_treatment$chemotherapy,
+  outcome = train_labels
+)
+print(age_chemo_results)
+
+
+# 4.2 ER status and hormone therapy
+er_hormone_results <- analyse_subgroup(
+  group = train_clinical$er_status,
+  treatment = train_treatment$hormone_therapy,
+  outcome = train_labels
+)
+print(er_hormone_results)
+
+# 4.3 Histological grade and chemotherapy
+grade_chemo_results <- analyse_subgroup(
+  group = train_clinical$neoplasm_histologic_grade,
+  treatment = train_treatment$chemotherapy,
+  outcome = train_labels
+)
+print(grade_chemo_results)
+```
+
+# Step 5-**Treatment Feature Preprocessing**
+
+```{r}
+train_treatment_processed <- train_treatment
+test_treatment_processed <- test_treatment
+
+# Define a function to clean surgery information
+clean_surgery <- function(x) {
+  x <- trimws(as.character(x))
+  x[is.na(x) | x == ""] <- "Unknown"
+  return(x)
+}
+# Handle missing surgery information
+train_treatment_processed$type_of_breast_surgery <-
+  clean_surgery(train_treatment$type_of_breast_surgery)
+test_treatment_processed$type_of_breast_surgery <-
+  clean_surgery(test_treatment$type_of_breast_surgery)
+
+
+
+# Define surgery levels using training data
+surgery_levels <- sort(unique(
+  train_treatment_processed$type_of_breast_surgery
+))
+
+# Check for unseen surgery categories
+stopifnot(all(
+  test_treatment_processed$type_of_breast_surgery %in%
+    surgery_levels
+))
+
+
+# Convert surgery type into a factor
+train_treatment_processed$type_of_breast_surgery <-
+  factor(
+    train_treatment_processed$type_of_breast_surgery,
+    levels = surgery_levels
+  )
+
+test_treatment_processed$type_of_breast_surgery <-
+  factor(
+    test_treatment_processed$type_of_breast_surgery,
+    levels = surgery_levels
+  )
+
+# Define binary treatment variables
+binary_treatments <- c("chemotherapy","hormone_therapy","radio_therapy")
+
+# Convert binary treatment variables into factors
+for (feature in binary_treatments) {
+  
+  stopifnot(
+    all(train_treatment[[feature]] %in% c(0, 1)),
+    all(test_treatment[[feature]] %in% c(0, 1))
+  )
+  
+  train_treatment_processed[[feature]] <- factor(
+    train_treatment[[feature]],
+    levels = c(0, 1),
+    labels = c("No", "Yes")
+  )
+  
+  test_treatment_processed[[feature]] <- factor(
+    test_treatment[[feature]],
+    levels = c(0, 1),
+    labels = c("No", "Yes")
+  )
+}
+
+# Check processed data
+head(train_treatment_processed)
+
+# Check variable types
+sapply(train_treatment_processed, class)
+sapply(test_treatment_processed, class)
+
+# Check factor levels
+lapply(train_treatment_processed, levels)
+lapply(test_treatment_processed, levels)
+
+# Check missing values
+colSums(is.na(train_treatment_processed))
+colSums(is.na(test_treatment_processed))
+
+# Check dimensions
+dim(train_treatment_processed)
+dim(test_treatment_processed)
+```
+
+# 6-**Feature Integration**
+
+```{r}
+# Step 6: Feature Integration
+
+# Check patient alignment before integration
+stopifnot(
+  identical(
+    rownames(train_combined),
+    rownames(train_treatment_processed)
+  ),
+  identical(
+    rownames(test_combined),
+    rownames(test_treatment_processed)
+  ),
+  identical(rownames(train_combined), rownames(train_data)),
+  identical(rownames(test_combined), rownames(test_data))
+)
+
+
+# Combine clinical, gene and treatment features
+train_extended <- cbind(train_combined,train_treatment_processed)
+test_extended <- cbind(test_combined,test_treatment_processed)
+
+# Check dataset dimensions
+dim(train_extended)
+dim(test_extended)
+# Check all feature names
+colnames(train_extended)
+# Check variable types
+sapply(train_extended, class)
+# Check missing values
+colSums(is.na(train_extended))
+colSums(is.na(test_extended))
+
+
+# Check data consistency
+stopifnot(
+  ncol(train_extended) == 22,
+  ncol(test_extended) == 22,
+  nrow(train_extended) == length(train_labels),
+  nrow(test_extended) == length(test_labels),
+  identical(colnames(train_extended),
+            colnames(test_extended)),
+  !anyDuplicated(colnames(train_extended)),
+  !anyNA(train_extended),
+  !anyNA(test_extended),
+  identical(as.character(train_labels),
+            as.character(train_data$death_5yr)),
+  identical(as.character(test_labels),
+            as.character(test_data$death_5yr))
+)
+
+# Display feature composition
+feature_summary <- data.frame(
+  Feature_Type = c("Clinical", "Gene", "Treatment"),
+  Number = c(
+    length(clinical_features),
+    length(final_selected_genes),
+    length(treatment_features)
+  )
+)
+
+print(feature_summary)
+cat("Feature integration completed successfully.")
+```
+
+# Step 7: Train Treatment-informed Balanced Random Forest
+
+```{r}
+library(randomForest)
+
+# Calculate minority class size
+minority_size <- min(table(train_labels))
+
+set.seed(123)
+# Train the extended random forest model
+rf_treatment <- randomForest(
+  x = train_extended,
+  y = train_labels,
+  ntree = 500,
+  mtry = 4,
+  importance = TRUE,
+  strata = train_labels,
+  sampsize = c(
+    Negative = minority_size,
+    Positive = minority_size
+  ),
+  replace = TRUE
+)
+
+# Display model results
+print(rf_treatment)
+# Check model input features
+names(rf_treatment$forest$ncat)
+# Check the number of input features
+length(rf_treatment$forest$ncat)
+```
+
+```{r}
+# Step 8.1: OOB ROC and PRC Comparison
+
+library(precrec)
+library(ggplot2)
+
+# Extract OOB prediction scores
+prob_oob_baseline <- rf_survival$votes[, "Positive"]
+prob_oob_treatment <- rf_treatment$votes[, "Positive"]
+
+# Convert outcome labels
+actual_oob <- as.integer(train_labels == "Positive")
+
+# Check data consistency
+stopifnot(
+  length(prob_oob_baseline) == length(actual_oob),
+  length(prob_oob_treatment) == length(actual_oob),
+  !anyNA(prob_oob_baseline),
+  !anyNA(prob_oob_treatment)
+)
+
+# Combine model predictions
+comparison_oob <- precrec::mmdata(
+  scores = list(
+    prob_oob_baseline,
+    prob_oob_treatment
+  ),
+  labels = list(
+    actual_oob,
+    actual_oob
+  ),
+  modnames = c(
+    "Baseline Model",
+    "Treatment Model"
+  )
+)
+
+# Generate ROC and PRC curves
+curves_oob <- precrec::evalmod(comparison_oob)
+
+# Visualise ROC and PRC curves
+print(autoplot(curves_oob))
+
+# Calculate AUROC and AUPRC
+auc_oob <- precrec::auc(curves_oob)
+
+print(auc_oob)
+```
+
+```{r}
+# Step 8.2: Create stratified five-fold cross-validation
+
+set.seed(123)
+
+# Define the number of folds
+k <- 5
+
+# Initialise fold assignments
+fold_id <- integer(length(train_labels))
+
+# Assign folds separately for each outcome class
+for (class_label in levels(train_labels)) {
+  
+  class_index <- which(train_labels == class_label)
+  
+  fold_id[class_index] <- sample(
+    rep(seq_len(k), length.out = length(class_index))
+  )
+}
+
+# Check the distribution of outcome labels
+table(
+  Fold = fold_id,
+  Outcome = train_labels
+)
+
+# Check the sample size of each fold
+table(fold_id)
+
+# Check fold assignments
+stopifnot(
+  length(fold_id) == nrow(train_data),
+  all(fold_id %in% seq_len(k))
+)
+```
+
+下面这个chunk是错误的
+
+```{r}
+# Step 8.3: Five-fold Cross-validation
+
+library(randomForest)
+library(precrec)
+
+# Define clinical preprocessing function
+preprocess_clinical_cv <- function(raw_train, raw_valid) {
+  
+  x_train <- raw_train[, clinical_features, drop = FALSE]
+  x_valid <- raw_valid[, clinical_features, drop = FALSE]
+  
+  # Impute tumour size using training median
+  size_median <- median(x_train$tumor_size, na.rm = TRUE)
+  
+  x_train$tumor_size[is.na(x_train$tumor_size)] <- size_median
+  x_valid$tumor_size[is.na(x_valid$tumor_size)] <- size_median
+  
+  # Impute histological grade using training mode
+  grade_train <- as.character(x_train$neoplasm_histologic_grade)
+  grade_valid <- as.character(x_valid$neoplasm_histologic_grade)
+  
+  grade_mode <- names(sort(
+    table(grade_train[!is.na(grade_train) & grade_train != ""]),
+    decreasing = TRUE
+  ))[1]
+  
+  grade_train[is.na(grade_train) | grade_train == ""] <- grade_mode
+  grade_valid[is.na(grade_valid) | grade_valid == ""] <- grade_mode
+  
+  x_train$neoplasm_histologic_grade <- grade_train
+  x_valid$neoplasm_histologic_grade <- grade_valid
+  
+  # Clean histological subtypes
+  subtype_train <- trimws(as.character(
+    x_train$tumor_other_histologic_subtype
+  ))
+  
+  subtype_valid <- trimws(as.character(
+    x_valid$tumor_other_histologic_subtype
+  ))
+  
+  subtype_train[is.na(subtype_train) | subtype_train == ""] <- "Unknown"
+  subtype_valid[is.na(subtype_valid) | subtype_valid == ""] <- "Unknown"
+  
+  # Identify rare categories within training fold
+  subtype_counts <- table(subtype_train)
+  
+  rare_subtypes <- setdiff(
+    names(subtype_counts[subtype_counts < 20]),
+    "Unknown"
+  )
+  
+  subtype_train[subtype_train %in% rare_subtypes] <- "Other"
+  subtype_valid[subtype_valid %in% rare_subtypes] <- "Other"
+  
+  subtype_levels <- sort(unique(c(
+    subtype_train, "Other", "Unknown"
+  )))
+  
+  subtype_valid[!subtype_valid %in% subtype_levels] <- "Other"
+  
+  x_train$tumor_other_histologic_subtype <- factor(
+    subtype_train, levels = subtype_levels
+  )
+  
+  x_valid$tumor_other_histologic_subtype <- factor(
+    subtype_valid, levels = subtype_levels
+  )
+  
+  # Convert categorical clinical features
+  categorical_features <- c(
+    "neoplasm_histologic_grade",
+    "er_status",
+    "pr_status",
+    "her2_status"
+  )
+  
+  for (feature in categorical_features) {
+    
+    x_train[[feature]] <- factor(
+      as.character(x_train[[feature]])
+    )
+    
+    x_valid[[feature]] <- factor(
+      as.character(x_valid[[feature]]),
+      levels = levels(x_train[[feature]])
+    )
+  }
+  
+  stopifnot(!anyNA(x_train), !anyNA(x_valid))
+  
+  return(list(train = x_train, valid = x_valid))
+}
+
+
+# Define balanced random forest function
+fit_balanced_rf <- function(x, y, seed) {
+  
+  minority_n <- min(table(y))
+  
+  set.seed(seed)
+  
+  randomForest(
+    x = x,
+    y = y,
+    ntree = 500,
+    mtry = 4,
+    importance = TRUE,
+    strata = y,
+    sampsize = c(
+      Negative = minority_n,
+      Positive = minority_n
+    ),
+    replace = TRUE
+  )
+}
+
+
+# Define fold-specific gene selection function
+select_genes_cv <- function(gene_data, labels, seed) {
+  
+  # Remove zero-variance genes
+  variable_genes <- vapply(
+    gene_data,
+    function(x) all(is.finite(x)) && sd(x) > 0,
+    logical(1)
+  )
+  
+  gene_data <- gene_data[, variable_genes, drop = FALSE]
+  
+  # Welch's t-test
+  p_values <- sapply(gene_data, function(gene) {
+    
+    tryCatch(
+      t.test(
+        gene[labels == "Negative"],
+        gene[labels == "Positive"]
+      )$p.value,
+      error = function(e) 1
+    )
+  })
+  
+  # Benjamini-Hochberg correction
+  adjusted_p <- p.adjust(p_values, method = "BH")
+  
+  candidate_genes <- names(adjusted_p)[adjusted_p < 0.1]
+  
+  stopifnot(length(candidate_genes) >= 10)
+  
+  # Train preliminary balanced random forest
+  minority_n <- min(table(labels))
+  
+  set.seed(seed)
+  
+  rf_selection <- randomForest(
+    x = gene_data[, candidate_genes, drop = FALSE],
+    y = labels,
+    ntree = 500,
+    importance = TRUE,
+    strata = labels,
+    sampsize = c(
+      Negative = minority_n,
+      Positive = minority_n
+    ),
+    replace = TRUE
+  )
+  
+  # Rank genes by permutation importance
+  gene_importance <- importance(
+    rf_selection,
+    type = 1,
+    scale = FALSE
+  )
+  
+  ranked_genes <- rownames(gene_importance)[
+    order(gene_importance[, 1], decreasing = TRUE)
+  ]
+  
+  return(head(ranked_genes, 10))
+}
+
+
+# Define model evaluation function
+evaluate_cv <- function(model, valid_data, valid_labels) {
+  
+  scores <- predict(
+    model,
+    newdata = valid_data,
+    type = "prob"
+  )[, "Positive"]
+  
+  curves <- precrec::evalmod(
+    scores = scores,
+    labels = as.integer(valid_labels == "Positive")
+  )
+  
+  auc_table <- precrec::auc(curves)
+  
+  return(list(
+    AUROC = auc_table$aucs[auc_table$curvetypes == "ROC"],
+    AUPRC = auc_table$aucs[auc_table$curvetypes == "PRC"],
+    Scores = scores
+  ))
+}
+
+
+# Initialise result storage
+cv_results <- data.frame()
+cv_selected_genes <- vector("list", k)
+
+# Store out-of-fold predictions for subgroup analysis
+oof_baseline <- rep(NA_real_, length(train_labels))
+oof_treatment <- rep(NA_real_, length(train_labels))
+
+
+# Perform five-fold cross-validation
+for (fold in seq_len(k)) {
+  
+  cat("\nProcessing Fold", fold, "\n")
+  
+  # Define training and validation indices
+  train_idx <- which(fold_id != fold)
+  valid_idx <- which(fold_id == fold)
+  
+  fold_train_labels <- train_labels[train_idx]
+  fold_valid_labels <- train_labels[valid_idx]
+  
+  # Preprocess clinical features within each fold
+  clinical_cv <- preprocess_clinical_cv(
+    train_data[train_idx, , drop = FALSE],
+    train_data[valid_idx, , drop = FALSE]
+  )
+  
+  # Perform fold-specific gene selection
+  selected_genes_cv <- select_genes_cv(
+    train_gene[train_idx, , drop = FALSE],
+    fold_train_labels,
+    seed = 123 + fold
+  )
+  
+  cv_selected_genes[[fold]] <- selected_genes_cv
+  
+  # Extract selected gene features
+  gene_train_cv <- train_gene[
+    train_idx, selected_genes_cv, drop = FALSE
+  ]
+  
+  gene_valid_cv <- train_gene[
+    valid_idx, selected_genes_cv, drop = FALSE
+  ]
+  
+  # Extract treatment features
+  treatment_train_cv <- train_treatment_processed[
+    train_idx, , drop = FALSE
+  ]
+  
+  treatment_valid_cv <- train_treatment_processed[
+    valid_idx, , drop = FALSE
+  ]
+  
+  # Construct baseline datasets
+  baseline_train_cv <- cbind(
+    clinical_cv$train,
+    gene_train_cv
+  )
+  
+  baseline_valid_cv <- cbind(
+    clinical_cv$valid,
+    gene_valid_cv
+  )
+  
+  # Construct treatment-informed datasets
+  extended_train_cv <- cbind(
+    baseline_train_cv,
+    treatment_train_cv
+  )
+  
+  extended_valid_cv <- cbind(
+    baseline_valid_cv,
+    treatment_valid_cv
+  )
+  
+  # Check feature dimensions
+  stopifnot(
+    ncol(baseline_train_cv) == 18,
+    ncol(extended_train_cv) == 22,
+    !anyNA(baseline_valid_cv),
+    !anyNA(extended_valid_cv)
+  )
+  
+  # Train baseline model
+  rf_baseline_cv <- fit_balanced_rf(
+    baseline_train_cv,
+    fold_train_labels,
+    seed = 123 + fold
+  )
+  
+  # Train treatment-informed model
+  rf_treatment_cv <- fit_balanced_rf(
+    extended_train_cv,
+    fold_train_labels,
+    seed = 123 + fold
+  )
+  
+  # Evaluate both models
+  baseline_eval <- evaluate_cv(
+    rf_baseline_cv,
+    baseline_valid_cv,
+    fold_valid_labels
+  )
+  
+  treatment_eval <- evaluate_cv(
+    rf_treatment_cv,
+    extended_valid_cv,
+    fold_valid_labels
+  )
+  
+  # Save out-of-fold prediction scores
+  oof_baseline[valid_idx] <- baseline_eval$Scores
+  oof_treatment[valid_idx] <- treatment_eval$Scores
+  
+  # Save evaluation results
+  cv_results <- rbind(
+    cv_results,
+    data.frame(
+      Fold = fold,
+      Model = c("Baseline", "Treatment"),
+      AUROC = c(
+        baseline_eval$AUROC,
+        treatment_eval$AUROC
+      ),
+      AUPRC = c(
+        baseline_eval$AUPRC,
+        treatment_eval$AUPRC
+      )
+    )
+  )
+  
+  cat("Fold", fold, "completed.\n")
+}
+
+# Check out-of-fold predictions
+stopifnot(
+  !anyNA(oof_baseline),
+  !anyNA(oof_treatment)
+)
+
+# Display results from all five folds
+print(cv_results)
+
+# Calculate mean performance
+cv_mean <- stats::aggregate(
+  x = cv_results[, c("AUROC", "AUPRC")],
+  by = list(Model = cv_results$Model),
+  FUN = base::mean
+)
+
+# Calculate standard deviations
+cv_sd <- stats::aggregate(
+  x = cv_results[, c("AUROC", "AUPRC")],
+  by = list(Model = cv_results$Model),
+  FUN = stats::sd
+)
+
+# Combine summary statistics
+cv_summary <- data.frame(
+  Model = cv_mean$Model,
+  Mean_AUROC = cv_mean$AUROC,
+  SD_AUROC = cv_sd$AUROC,
+  Mean_AUPRC = cv_mean$AUPRC,
+  SD_AUPRC = cv_sd$AUPRC
+)
+
+print(cv_summary)
+```
+
+```{r}
+# Step 8.4: Test Set Evaluation
+
+library(precrec)
+library(ggplot2)
+
+# Check patient alignment
+stopifnot(
+  identical(rownames(test_combined), rownames(test_extended)),
+  identical(as.character(test_labels),
+            as.character(test_data$death_5yr))
+)
+
+# Predict scores using the baseline model
+prob_test_baseline <- predict(
+  rf_survival,
+  newdata = test_combined,
+  type = "prob"
+)[, "Positive"]
+
+# Predict scores using the treatment model
+prob_test_treatment <- predict(
+  rf_treatment,
+  newdata = test_extended,
+  type = "prob"
+)[, "Positive"]
+
+# Convert actual outcome labels
+actual_test <- as.integer(test_labels == "Positive")
+
+# Check prediction consistency
+stopifnot(
+  length(prob_test_baseline) == length(actual_test),
+  length(prob_test_treatment) == length(actual_test),
+  !anyNA(prob_test_baseline),
+  !anyNA(prob_test_treatment)
+)
+
+# Combine model predictions
+comparison_test <- precrec::mmdata(
+  scores = list(
+    prob_test_baseline,
+    prob_test_treatment
+  ),
+  labels = list(
+    actual_test,
+    actual_test
+  ),
+  modnames = c(
+    "Baseline Model",
+    "Treatment Model"
+  )
+)
+
+# Generate ROC and PRC curves
+curves_test <- precrec::evalmod(comparison_test)
+
+# Plot ROC and PRC curves
+print(autoplot(curves_test))
+
+# Calculate AUROC and AUPRC
+auc_test <- precrec::auc(curves_test)
+
+print(auc_test)
+
+# Convert scores into predicted labels
+pred_test_baseline <- factor(
+  ifelse(prob_test_baseline > 0.5, "Positive", "Negative"),
+  levels = c("Negative", "Positive")
+)
+
+pred_test_treatment <- factor(
+  ifelse(prob_test_treatment > 0.5, "Positive", "Negative"),
+  levels = c("Negative", "Positive")
+)
+
+# Generate confusion matrices
+cm_baseline <- table(
+  Actual = test_labels,
+  Predicted = pred_test_baseline
+)
+
+cm_treatment <- table(
+  Actual = test_labels,
+  Predicted = pred_test_treatment
+)
+
+# Display confusion matrices
+print(cm_baseline)
+print(cm_treatment)
+```
+
+下面这个chunk是错误的
+
+```{r}
+# Step 9: Subgroup Evaluation
+
+library(precrec)
+
+# Define subgroup evaluation function
+evaluate_subgroup <- function(group, group_name) {
+  
+  group <- as.character(group)
+  group[is.na(group) | group == ""] <- "Unknown"
+  
+  results <- data.frame()
+  
+  for (category in unique(group)) {
+    
+    # Identify patients in the subgroup
+    idx <- which(group == category)
+    
+    labels <- as.integer(
+      train_labels[idx] == "Positive"
+    )
+    
+    n_total <- length(idx)
+    n_positive <- sum(labels == 1)
+    n_negative <- sum(labels == 0)
+    
+    # Identify subgroups with insufficient samples
+    small_subgroup <- (
+      n_total < 30 |
+        n_positive < 10 |
+        n_negative < 10
+    )
+    
+    baseline_auroc <- NA_real_
+    baseline_auprc <- NA_real_
+    treatment_auroc <- NA_real_
+    treatment_auprc <- NA_real_
+    
+    if (!small_subgroup) {
+      
+      # Evaluate baseline model
+      baseline_auc <- precrec::auc(
+        precrec::evalmod(
+          scores = oof_baseline[idx],
+          labels = labels
+        )
+      )
+      
+      # Evaluate treatment model
+      treatment_auc <- precrec::auc(
+        precrec::evalmod(
+          scores = oof_treatment[idx],
+          labels = labels
+        )
+      )
+      
+      baseline_auroc <- baseline_auc$aucs[
+        baseline_auc$curvetypes == "ROC"
+      ]
+      
+      baseline_auprc <- baseline_auc$aucs[
+        baseline_auc$curvetypes == "PRC"
+      ]
+      
+      treatment_auroc <- treatment_auc$aucs[
+        treatment_auc$curvetypes == "ROC"
+      ]
+      
+      treatment_auprc <- treatment_auc$aucs[
+        treatment_auc$curvetypes == "PRC"
+      ]
+    }
+    
+    # Store subgroup results
+    results <- rbind(
+      results,
+      data.frame(
+        Subgroup_Type = group_name,
+        Group = category,
+        N = n_total,
+        Deaths = n_positive,
+        PRC_Baseline = n_positive / n_total,
+        Baseline_AUROC = baseline_auroc,
+        Treatment_AUROC = treatment_auroc,
+        Delta_AUROC = treatment_auroc - baseline_auroc,
+        Baseline_AUPRC = baseline_auprc,
+        Treatment_AUPRC = treatment_auprc,
+        Delta_AUPRC = treatment_auprc - baseline_auprc,
+        Small_Subgroup = small_subgroup
+      )
+    )
+  }
+  
+  return(results)
+}
+
+# Check out-of-fold prediction consistency
+stopifnot(
+  length(oof_baseline) == length(train_labels),
+  length(oof_treatment) == length(train_labels),
+  !anyNA(oof_baseline),
+  !anyNA(oof_treatment)
+)
+
+# 9.1 Age subgroup evaluation
+age_evaluation <- evaluate_subgroup(
+  age_group,
+  "Age"
+)
+
+# 9.2 ER status subgroup evaluation
+er_evaluation <- evaluate_subgroup(
+  train_data$er_status,
+  "ER Status"
+)
+
+# 9.3 Histological grade subgroup evaluation
+grade_evaluation <- evaluate_subgroup(
+  train_data$neoplasm_histologic_grade,
+  "Histological Grade"
+)
+
+# Combine subgroup evaluation results
+subgroup_results <- rbind(
+  age_evaluation,
+  er_evaluation,
+  grade_evaluation
+)
+
+# Display results
+print(subgroup_results)
+
+# Rank subgroups by AUPRC improvement
+subgroup_ranked <- subgroup_results[
+  order(
+    subgroup_results$Delta_AUPRC,
+    decreasing = TRUE
+  ),
+]
+
+print(subgroup_ranked)
+```
+
+下面这个chunk是错误的
+
+```{r}
+# Step 9.2: Visualise subgroup performance
+
+library(ggplot2)
+
+# Remove subgroups with insufficient samples
+plot_data <- subgroup_results[
+  !subgroup_results$Small_Subgroup, 
+]
+
+# Define improvement direction
+plot_data$Direction <- ifelse(
+  plot_data$Delta_AUPRC > 0,
+  "Improved",
+  "Decreased"
+)
+
+# Create subgroup comparison plot
+subgroup_plot <- ggplot(
+  plot_data,
+  aes(
+    x = Delta_AUPRC,
+    y = Group,
+    fill = Direction
+  )
+) +
+  geom_col(width = 0.65) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed"
+  ) +
+  facet_grid(
+    Subgroup_Type ~ .,
+    scales = "free_y",
+    space = "free_y"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Improved" = "#009E9A",
+      "Decreased" = "#E76F51"
+    )
+  ) +
+  labs(
+    title = "Additional Predictive Value of Treatment Information",
+    subtitle = "Subgroup analysis using out-of-fold predictions",
+    x = "Change in AUPRC (Treatment - Baseline)",
+    y = "Patient Subgroup",
+    fill = "Performance"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+
+print(subgroup_plot)
+```
+
+```{r}
+# Step 8.5: ROC and PR curves of the treatment model
+
+library(precrec)
+library(ggplot2)
+
+# Generate ROC and PR curves
+curves_treatment <- precrec::evalmod(
+  scores = prob_test_treatment,
+  labels = as.integer(test_labels == "Positive"),
+  modnames = "Treatment Model"
+)
+
+# Visualise ROC and PR curves
+print(autoplot(curves_treatment))
+
+# Calculate ROC-AUC and PRC-AUC
+auc_treatment <- precrec::auc(curves_treatment)
+
+print(auc_treatment)
+```

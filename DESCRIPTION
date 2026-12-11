@@ -1,0 +1,21 @@
+
+Package: METABRICPredictor
+Type: Package
+Title: Predicting Five-Year Breast Cancer Survival Using METABRIC Data
+Version: 0.1.0
+Authors@R: c(
+    person(
+      "Runyu", "Yang",
+      email = "Runyu.Yang24@student.xjtlu.edu.cn",
+      role = c("aut", "cre")
+    )
+  )
+Description: Provides random forest models for predicting five-year
+    overall survival in breast cancer patients using clinical,
+    gene expression and treatment features from the METABRIC dataset.
+    Includes baseline and treatment-extended prediction functions.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Imports:
+    stats
+RoxygenNote: 7.3.3
